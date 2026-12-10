@@ -58,7 +58,11 @@ Key design points:
   as in Rule Language §1.8.
 * **Combining matched rules.** Rules run by priority, then id (code-point order); a matching stop rule
   ends evaluation. The final decision is the most severe matched decision (DECLINE > HOLD > APPROVE);
-  `reason_codes` are the matched rules' reasons in evaluation order; no match gives the ruleset default.
+  `reason_codes` are the reasons of only those matched rules whose decision is that winning decision,
+  in evaluation order (organizers' clarification of 10 Dec); no match gives the ruleset default.
+* **Memory over the 48-hour window.** Payload fingerprints are stored as SHA-256 digests, and once a
+  night's `SESSION_END` is processed its event history is dropped (later deliveries can only be
+  duplicates or stale), so many nights fit in a small free instance.
 * **facts** carries every built-in fact and feature that an enabled rule of the live ruleset reads
   (never `event.*` fields, never undefined names), with `null` for a missing value.
 

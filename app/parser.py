@@ -55,16 +55,16 @@ def _protect(text: str):
 # ---------------------------------------------------------------- outcome
 DEC_RE = re.compile(
     r"\b(?:(approve|hold|decline)s? (?:it|this|the (?:event|payment|transaction|transfer|request|"
-    r"cash-?out|bill payment|card payment|money event))\b"
+    r"mfs cash-?out|cash-?out|bill payment|card payment|money event|withdrawal|outgoing payment|purchase|charge))\b"
     r"|put (?:it|this) on (hold)\b"
-    r"|(?:it|this|the (?:event|payment|transaction|transfer))(?: is| should be| must be| will be| gets| get)"
+    r"|(?:it|this|the (?:event|payment|transaction|transfer|mfs cash-?out|cash-?out|card payment|bill payment))(?: is| should be| must be| will be| gets| get)"
     r" (approved|held|declined)\b"
     r"|\b(approving|holding|declining) it\b)", re.I)
 DEC_MAP = {"approve": "APPROVE", "hold": "HOLD", "decline": "DECLINE", "approved": "APPROVE",
            "held": "HOLD", "declined": "DECLINE", "approving": "APPROVE", "holding": "HOLD",
            "declining": "DECLINE"}
 STOP_T = r"(?:don't|do not|does not|doesn't|no need to|without|never) (?:check|evaluate|look at)(?:ing)? any (?:further|more|other|later) rules?|no (?:further|more|later) rules? (?:are|is|get|should be) (?:checked|evaluated)"
-STOP_F = r"(?:keep|keeps|continue|carry on|go on) (?:checking|evaluating|with)(?: the rest| the remaining rules| the other rules| the later rules| the next rules)?|keep checking the rest"
+STOP_F = r"(?:keep|keeps|continue|carry on|go on)(?: on)? (?:checking|evaluating|with)(?: the rest| the remaining rules| the other rules| the later rules| the next rules)?|keep checking the rest"
 REASON_ANY = r"(?:account takeover|mule activity|social engineering scam|card testing|dormant reactivation|no fraud reason)"
 
 
@@ -269,15 +269,27 @@ def _comparison(s: str, store: dict):
     m = re.search(r"\b(?:is not equal to|is something other than|does not equal|isn't equal to)\s+(.*)$", s, re.I)
     if m:
         return "neq", _scalar(m.group(1), store), s[:m.start()]
+    # "made in "Dhaka"", "came from "AE"": a quoted value after a place/origin verb is eq
+    m = re.search(r"\b(?:was |is |were )?(?:made|happened|done|initiated|placed) (?:in|from|at) (qq\d+qq)", s, re.I)
+    if m:
+        return "eq", store[m.group(1)], s[:m.start()].rstrip() + " made in "
+    m = re.search(r"\b(?:came|comes|coming|was sent|is sent|were sent|sent) from (qq\d+qq)", s, re.I)
+    if m:
+        return "eq", store[m.group(1)], s[:m.start()].rstrip() + " came from "
     m = re.search(r"\b(?:is equal to|equals|is exactly|is)\s+(the number -?\d+|the string qq\d+qq|qq\d+qq|true|false|null)\b", s, re.I)
     if m:
         return "eq", _scalar(m.group(1), store), s[:m.start()]
     num = r"(-?\d+)"
+    # "more than the number 5000": the type word is redundant for a numeric comparison
+    s = re.sub(r"\b(at least|no more than|more than|less than) the number (-?\d+)", r"\1 \2", s, flags=re.I)
+    s = re.sub(r"\bthe number (-?\d+)((?: \w+){0,3}? or (?:more|less)\b)", r"\1\2", s, flags=re.I)
     pats = [
         (r"\bat least " + num, "gte"), (num + r"(?: \w+){0,3}? or more\b", "gte"),
         (r"\bno more than " + num, "lte"), (num + r"(?: \w+){0,3}? or less\b", "lte"),
         (r"\bmore than " + num, "gt"), (r"\bless than " + num, "lt"),
         (r"\b(?:is equal to|equals|is exactly|exactly) " + num, "eq"),
+        # plain "is 0" / "are 3" (checked last, so "is 3 or more" stays gte)
+        (r"\b(?:is|are|was|were) " + num + r"\b(?!\s*(?:%|percent|per cent|or\b|minutes|days|times))", "eq"),
     ]
     found = []
     for p, op in pats:
@@ -485,21 +497,23 @@ def _leaf(t: str, store: dict, parens: dict) -> dict:
     m = re.match(r"^(?:it(?:'s| is)|the event is|this is|the event type is) (?:an? )?(transfer|mfs cash-out|cash-out|card payment|bill payment|login|salary credit|incoming remittance)\b(.*)$", low)
     if m and not m.group(2).strip():
         return {"fact": "event.type", "op": "eq", "value": EVENT_TYPE_NAMES[m.group(1)]}
-    m = re.search(r"\b(?:sent|made|going|paid) (?:by|over|via|through|on) (npsb|beftn|rtgs|internal)\b", low) \
-        or re.search(r"\brail is (npsb|beftn|rtgs|internal)\b", low)
+    m = re.search(r"\b(?:by|over|via|through|on|using|uses) (npsb|beftn|rtgs|internal)\b", low) \
+        or re.search(r"\brail is (npsb|beftn|rtgs|internal)\b", low) \
+        or re.search(r"\b(npsb|beftn|rtgs|internal) (?:transfer|payment)\b", low)
     if m and len(low.split()) <= 10:
         neg = bool(re.search(r"\bnot\b", low))
         return {"fact": "event.rail", "op": "neq" if neg else "eq", "value": m.group(1).upper()}
     for word, seg in SEGMENTS.items():
-        if re.search(r"\b(?:customer is (?:an? )?|segment is |for |customers? (?:in|from) the )%s" % word, low) \
+        if re.search(r"\b(?:customer is (?:an? )?|segment is |for |customers? (?:in|from) the |belongs to the |(?:is |are )?in the )%s" % word, low) \
                 and "qq" not in t and len(low.split()) <= 8:
             return {"fact": "event.customer.segment", "op": "eq", "value": seg}
     if re.search(r"\b(?:online|on the internet)\b", low) and "card" in low and len(low.split()) <= 8 and not re.search(r"\d", low):
         return {"fact": "event.entry_mode", "op": "eq", "value": "ONLINE"}
     if re.search(r"point of sale|\bpos\b|in person|in store", low) and len(low.split()) <= 10 and not re.search(r"\d", low):
         return {"fact": "event.entry_mode", "op": "eq", "value": "POS"}
-    if re.search(r"(?:made|happening|done|is) (?:from |in )?(?:outside |away from )?(?:the customer's|their|his|her) (?:home|usual)", low) \
-            or re.search(r"\bhome (?:city|district|area)\b", low):
+    if "qq" not in low and (
+            re.search(r"(?:made|happening|done|is) (?:from |in )?(?:outside |away from )?(?:the customer's|their|his|her) (?:home|usual)", low)
+            or re.search(r"\bhome (?:city|district|area)\b", low)):
         away = bool(re.search(r"outside|away from|not in|isn't in|is not|other than", low))
         return {"fact": "txn.geo_is_home", "op": "eq", "value": not away}
 
@@ -527,6 +541,13 @@ def _leaf(t: str, store: dict, parens: dict) -> dict:
         r"method.*(?:latest|last|previous|earlier)|(?:latest|last|previous|earlier).*method", lf))
     if re.search(r"first paid", lf) and re.search(r"days? ago|days", lf):
         return leaf("counterparty.first_seen_days")
+    # amount as a percentage of the monthly average (the comparison may have eaten "percent")
+    if re.search(r"percent|per ?cent|%", lf) and re.search(r"monthly", lf):
+        return leaf("txn.amount_pct_of_monthly_avg")
+    # the available balance "just before this event" is a built-in fact, not a feature
+    if re.search(r"\bbalance\b|could still spend", rf) and not re.search(
+            r"\b(?:largest|biggest|highest|sum|total|number of|how many|different|count)\b", rf):
+        return leaf("account.balance")
     if re.search(r"beneficiary|added (?:this payee|the payee|them|this account) as", rf) or \
             (re.search(r"added", rf) and re.search(r"payee", rf) and re.search(r"minutes", lf)):
         return leaf("counterparty.mins_since_beneficiary_add")
@@ -546,6 +567,8 @@ def _leaf(t: str, store: dict, parens: dict) -> dict:
         (r"merchant'?s? country|merchant is (?:based|located)|country of the merchant", "event.merchant.country"),
         (r"\bmerchant\b", "event.merchant.id"),
         (r"biller|kind of bill|bill category|type of bill", "event.biller_category"),
+        (r"\bevent(?:'s)? type\b|\btype of (?:the |this )?event\b|\bkind of event\b", "event.type"),
+        (r"customer'?s? (?:id|identifier)\b|\bcustomer id\b|\bid of the customer\b", "event.customer.id"),
         (r"remittance came from|source country|sent from|country (?:it|the remittance) came", "event.source_country"),
         (r"salary (?:was )?paid by|payer of the salary|employer|who paid the salary", "event.source"),
         (r"\bagent\b", "event.agent_id"),
@@ -573,15 +596,21 @@ def _leaf(t: str, store: dict, parens: dict) -> dict:
 def _resolve(node: Any, store: dict, parens: dict) -> Any:
     if "leaf" in node:
         txt = node["leaf"]
-        # a plain " and " between two complete comparisons is a two-part all
-        for m in re.finditer(r"\s+and\s+(?!or\b)", txt):
-            a, b = txt[:m.start()], txt[m.end():]
-            try:
-                la, lb = _leaf(a, store, parens), _leaf(b, store, parens)
-            except ParseFail:
-                continue
-            if _comparison(a, store)[0] or _comparison(b, store)[0] or True:
-                return {"all": [la, lb]}
+        # "A, B, and C" / "A and B" / "A and either B or C": when the text splits into a
+        # complete first condition and a complete rest, it is an all. Trying the splits
+        # before the whole-clause idioms stops an idiom from silently swallowing a part.
+        for sep in (r",\s*(?:and\s+)?", r"\s+and\s+(?!or\b)"):
+            for m in re.finditer(sep, txt):
+                a, b = txt[:m.start()], txt[m.end():]
+                if not a.strip(" ,;") or not b.strip(" ,;"):
+                    continue
+                try:
+                    la = _leaf(a, store, parens)
+                    lb = _resolve(_parse_group(b), store, parens)
+                except (ParseFail, KeyError, ValueError, IndexError):
+                    continue
+                rest = lb["all"] if isinstance(lb, dict) and set(lb) == {"all"} else [lb]
+                return {"all": [la] + rest}
         return _leaf(txt, store, parens)
     for k in ("all", "any"):
         if k in node:
@@ -596,8 +625,9 @@ def _flatten(node: Any) -> Any:
         kids = [_flatten(c) for c in node["all"]]
         out = []
         for c in kids:
-            if isinstance(c, dict) and set(c) == {"all"} and len(c["all"]) == 1:
-                out.append(c["all"][0])
+            # all inside all is the same condition: merge it into its parent
+            if isinstance(c, dict) and set(c) == {"all"} and len(c["all"]) >= 1:
+                out.extend(c["all"])
             else:
                 out.append(c)
         return {"all": out}

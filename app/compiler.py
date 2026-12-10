@@ -250,9 +250,11 @@ async def _compile_one(text: str) -> dict:
 
 def compile_texts(texts: list[str]) -> list[asyncio.Future]:
     out = []
+    loop = asyncio.get_running_loop()
     for t in texts:
         fut = _cache.get(t)
-        if fut is None or (fut.done() and (fut.cancelled() or fut.exception() is not None)):
+        if fut is None or fut.get_loop() is not loop or (
+                fut.done() and (fut.cancelled() or fut.exception() is not None)):
             fut = asyncio.ensure_future(_compile_one(t))
             _cache[t] = fut
         out.append(fut)

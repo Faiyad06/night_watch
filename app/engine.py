@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import os
@@ -22,8 +23,10 @@ RESPONSE_BUDGET_S = float(os.environ.get("NW_RESPONSE_BUDGET", "7.0"))
 
 def payload_key(ev: dict) -> str:
     # received_at is network metadata, not part of the event's identity.
-    return json.dumps({k: v for k, v in ev.items() if k != "received_at"},
-                      sort_keys=True, ensure_ascii=False)
+    # Stored as a digest so a finished night keeps only small fingerprints in memory.
+    raw = json.dumps({k: v for k, v in ev.items() if k != "received_at"},
+                     sort_keys=True, ensure_ascii=False)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
 def _fmt(v: Any) -> str:
@@ -114,12 +117,23 @@ class Session:
                 self.next_seq += 1
             if not fut.done():
                 fut.set_result((status, body))
+            if status == 200 and ev.get("type") == "SESSION_END":
+                self._compact()
         if self.pending:
             if self.timer is None or self.timer.done() or self.timer_for != self.next_seq:
                 if self.timer is not None and not self.timer.done():
                     self.timer.cancel()
                 self.timer_for = self.next_seq
                 self.timer = asyncio.ensure_future(self._gap_timer(self.next_seq))
+
+    def _compact(self) -> None:
+        """SESSION_END (seq N) is the last event of a night: after it, every delivery is a
+        duplicate (answered from `stored`) or stale. Drop the per-event history so the
+        48-hour evaluation with many nights stays well inside a free instance's memory."""
+        self.history = []
+        self.events_by_seq = {}
+        self.holds = {}
+        self.provisional = None
 
     async def _gap_timer(self, waiting_for: int) -> None:
         await asyncio.sleep(self.gap_s)
@@ -222,8 +236,12 @@ class Session:
 
         if matched:
             decision = max((r["then"]["decision"] for r in matched), key=lambda d: SEVERITY[d])
+            # Organizer clarification (Discord, 10 Dec 8:31 PM): reason_codes holds reasons only
+            # from the matched rules whose decision is the winning decision, in evaluation order.
             reasons = []
             for r in matched:
+                if r["then"]["decision"] != decision:
+                    continue
                 rc = r["then"]["reason"]
                 if rc not in reasons:
                     reasons.append(rc)
